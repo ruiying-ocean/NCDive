@@ -604,8 +604,8 @@ fn read_axis(file: &netcdf::File, path: &str, kind: AxisKind) -> Result<Axis> {
         }
         bounds.sort_by(f64::total_cmp);
         if kind == AxisKind::Latitude {
-            // cGENIE extrapolates outer edges past samples located exactly at the poles.
-            if inferred_bounds || (cgenie_edges && centers[index].abs() == 90.0) {
+            // cGENIE extrapolates outer edges past pole samples, which it may store as 89.9999991.
+            if inferred_bounds || (cgenie_edges && 90.0 - centers[index].abs() < 1e-6) {
                 for edge in bounds.iter_mut() {
                     *edge = edge.clamp(-90.0, 90.0);
                 }
@@ -1298,6 +1298,46 @@ mod tests {
             );
         }
         assert!(MapSlice::load(&path, "/phys_opsia", &[0, 0, 0], PlotKind::Map, &[]).is_err());
+    }
+
+    #[test]
+    fn cgenie_pole_sample_stored_just_below_ninety_is_clamped() {
+        let path = std::env::temp_dir().join(format!("ncdive-near-pole-{}.nc", std::process::id()));
+        let mut file = netcdf::create(&path).unwrap();
+        for (name, units, axis, values, edges) in [
+            (
+                "lat_moc",
+                "degrees_north",
+                "Y",
+                vec![-90.0, 0.0, 89.9999991462264],
+                vec![-95.65, -45.0, 45.0, 95.65],
+            ),
+            ("zt_moc", "m", "Z", vec![0.0, 100.0], vec![0.0, 50.0, 150.0]),
+        ] {
+            let edge_name = format!("{name}_edges");
+            file.add_dimension(name, values.len()).unwrap();
+            file.add_dimension(&edge_name, edges.len()).unwrap();
+            let mut coordinate = file.add_variable::<f64>(name, &[name]).unwrap();
+            coordinate.put_attribute("units", vec![units]).unwrap();
+            coordinate
+                .put_attribute("edges", vec![edge_name.as_str()])
+                .unwrap();
+            coordinate.put_attribute("axis", vec![axis]).unwrap();
+            coordinate.put_values(&values, ..).unwrap();
+            file.add_variable::<f64>(&edge_name, &[&edge_name])
+                .unwrap()
+                .put_values(&edges, ..)
+                .unwrap();
+        }
+        file.add_variable::<f64>("phys_opsi", &["zt_moc", "lat_moc"])
+            .unwrap()
+            .put_values(&[1.0; 6], ..)
+            .unwrap();
+        drop(file);
+        let section =
+            MapSlice::load(&path, "/phys_opsi", &[0, 0], PlotKind::LatitudeDepth, &[]).unwrap();
+        assert_eq!(section.x.bounds[2], [45.0, 90.0]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
