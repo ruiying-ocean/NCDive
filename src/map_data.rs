@@ -738,9 +738,7 @@ fn decoded(
     let default_fill = match variable.vartype() {
         // Read declared fills as attributes: a mismatched NaN type can make the C fill query return zero.
         NcVariableType::Float(_)
-        | NcVariableType::Int(
-            IntType::I8 | IntType::I16 | IntType::I32 | IntType::U8 | IntType::U16 | IntType::U32,
-        ) if variable.attribute("_FillValue").is_some() => None,
+        | NcVariableType::Int(_) if variable.attribute("_FillValue").is_some() => None,
         NcVariableType::Float(FloatType::F32) => variable.fill_value::<f32>()?.map(f64::from),
         NcVariableType::Float(FloatType::F64) => variable.fill_value::<f64>()?,
         NcVariableType::Int(IntType::I8) => variable.fill_value::<i8>()?.map(f64::from),
@@ -749,8 +747,11 @@ fn decoded(
         NcVariableType::Int(IntType::U8) => variable.fill_value::<u8>()?.map(f64::from),
         NcVariableType::Int(IntType::U16) => variable.fill_value::<u16>()?.map(f64::from),
         NcVariableType::Int(IntType::U32) => variable.fill_value::<u32>()?.map(f64::from),
-        // shortcut: plot integers up to 32 bits; add typed masking when supporting 64-bit fields.
-        _ => return Err("Map view supports floating point and up to 32-bit integer data.".into()),
+        // shortcut: 64-bit integers are masked as f64, so values beyond 2^53 can collide with
+        // the fill; add typed masking if huge int64 fields ever matter.
+        NcVariableType::Int(IntType::I64) => variable.fill_value::<i64>()?.map(|v| v as f64),
+        NcVariableType::Int(IntType::U64) => variable.fill_value::<u64>()?.map(|v| v as f64),
+        _ => return Err("Map view supports numeric data only.".into()),
     };
     let mut missing = numbers(variable, "missing_value")?;
     missing.extend(numbers(variable, "_FillValue")?);
@@ -1509,5 +1510,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn era5_int64_time_and_int64_fields_load() {
+        let path = std::env::temp_dir().join(format!("ncdive-int64-{}.nc", std::process::id()));
+        let mut file = netcdf::create(&path).unwrap();
+        // cfgrib/xarray write ERA5 time as int64 seconds and latitude north to south.
+        file.add_dimension("valid_time", 2).unwrap();
+        let mut time = file.add_variable::<i64>("valid_time", &["valid_time"]).unwrap();
+        time.put_attribute("units", "seconds since 1970-01-01").unwrap();
+        time.put_values(&[662_688_000i64, 665_366_400], ..).unwrap();
+        for (name, units, values) in [
+            ("latitude", "degrees_north", [10.0, -10.0]),
+            ("longitude", "degrees_east", [0.0, 180.0]),
+        ] {
+            file.add_dimension(name, 2).unwrap();
+            let mut coordinate = file.add_variable::<f64>(name, &[name]).unwrap();
+            coordinate.put_attribute("units", units).unwrap();
+            coordinate.put_values(&values, ..).unwrap();
+        }
+        let dims = ["valid_time", "latitude", "longitude"];
+        let mut sst = file.add_variable::<f32>("sst", &dims).unwrap();
+        sst.put_attribute("_FillValue", f32::NAN).unwrap();
+        sst.put_values(&[271.0f32, f32::NAN, 290.0, 300.0, 1.0, 2.0, 3.0, 4.0], ..)
+            .unwrap();
+        let mut count = file.add_variable::<i64>("count", &dims).unwrap();
+        count.put_attribute("_FillValue", -1i64).unwrap();
+        count.put_values(&[5i64, -1, 7, 8, 0, 0, 0, 0], ..).unwrap();
+        file.close().unwrap();
+
+        let map = MapSlice::load(&path, "/sst", &[1, 0, 0], PlotKind::Map, &[]).unwrap();
+        assert_eq!(map.values, [1.0, 2.0, 3.0, 4.0]);
+        assert!(map.selectors[0].label.starts_with("1991-02-01"));
+        let count = MapSlice::load(&path, "/count", &[0, 0, 0], PlotKind::Map, &[]).unwrap();
+        assert_eq!(count.valid_count, 3);
+        assert!(count.values[1].is_nan());
+        std::fs::remove_file(path).unwrap();
     }
 }
