@@ -205,7 +205,7 @@ impl MapPanel {
                     .hint_text("e.g. -1e35, -9999")
                     .desired_width(210.0),
             ).labelled_by(label).on_hover_text("Extra values to treat as missing, separated by commas or spaces. Use stored values, before scaling. Add 0 only when zero means missing. Applies to both inputs in a comparison.");
-            if ui.add(primary_button("Apply")).clicked()
+            if ui.button("Apply").clicked()
                 || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 match parse_missing_values(&self.missing_text) {

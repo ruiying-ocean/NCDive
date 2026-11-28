@@ -32,6 +32,8 @@ impl NcDiveApp {
         initial_file: Option<PathBuf>,
         #[cfg(target_os = "macos")] native_events: crate::native_menu::NativeEvents,
     ) -> Self {
+        // The panel fills are fixed light colours, so never follow the OS into dark mode.
+        cc.egui_ctx.set_theme(egui::Theme::Light);
         cc.egui_ctx.set_visuals(visuals());
         crate::typography::configure(&cc.egui_ctx);
         let mut app = Self {
@@ -402,7 +404,7 @@ fn visuals() -> egui::Visuals {
     // Light controls with a thin border, so text fields stay visible on light panels.
     widgets.inactive.weak_bg_fill = Color32::from_gray(247);
     widgets.inactive.bg_fill = Color32::from_gray(232);
-    widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_gray(212));
+    widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_gray(140));
     for (state, fill) in [(&mut widgets.hovered, hover), (&mut widgets.active, tint)] {
         state.weak_bg_fill = fill;
         state.bg_fill = fill;
