@@ -2,6 +2,8 @@ use eframe::egui::Color32;
 
 pub const MISSING: Color32 = Color32::from_rgb(215, 221, 225);
 pub const NON_POSITIVE: Color32 = Color32::from_rgb(229, 197, 167);
+/// Bands in filled-contour mode; cgeniepy's contourf default.
+pub const CONTOUR_LEVELS: usize = 15;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Palette {
@@ -49,6 +51,7 @@ pub struct ColourScale {
     pub limits: [f64; 2],
     pub palette: Palette,
     pub logarithmic: bool,
+    pub contours: bool,
 }
 
 impl ColourScale {
@@ -109,8 +112,32 @@ impl ColourScale {
             MISSING
         } else if self.logarithmic && value <= 0.0 {
             NON_POSITIVE
+        } else if self.contours {
+            self.band_colour(self.band(self.fraction(value)))
         } else {
             self.palette.colour(self.fraction(value))
+        }
+    }
+
+    /// Values outside the range the scale can colour, drawn as cells over filled contours.
+    pub fn masked(self, value: f64) -> bool {
+        !value.is_finite() || (self.logarithmic && value <= 0.0)
+    }
+
+    pub fn band(self, fraction: f64) -> usize {
+        ((fraction * CONTOUR_LEVELS as f64) as usize).min(CONTOUR_LEVELS - 1)
+    }
+
+    pub fn band_colour(self, band: usize) -> Color32 {
+        self.palette
+            .colour((band as f64 + 0.5) / CONTOUR_LEVELS as f64)
+    }
+
+    pub fn style(self) -> &'static str {
+        if self.contours {
+            "filled contours, 15 levels"
+        } else {
+            "no smoothing"
         }
     }
 
@@ -133,6 +160,7 @@ mod tests {
             limits: [1.0, 1000.0],
             palette: Palette::Viridis,
             logarithmic: true,
+            contours: false,
         };
         assert!((scale.fraction(10.0) - 1.0 / 3.0).abs() < 1e-12);
         assert!((scale.value_at(2.0 / 3.0) - 100.0).abs() < 1e-10);
@@ -151,6 +179,7 @@ mod tests {
             limits: [7.0, 7.0],
             palette: Palette::BlueRed,
             logarithmic: false,
+            contours: false,
         };
         assert_eq!(scale.fraction(7.0), 0.5);
         scale.auto_range(&[-2.0, 5.0, f64::NAN], true);

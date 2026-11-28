@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -9,7 +10,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Shape, S
 
 use crate::{
     app::{field, primary_button, section},
-    colour::{ColourScale, MISSING, NON_POSITIVE, Palette},
+    colour::{CONTOUR_LEVELS, ColourScale, MISSING, NON_POSITIVE, Palette},
     dataset::{Dataset, VariableInfo},
     grid::{GeoPolygon, contains},
     map_data::{
@@ -31,6 +32,7 @@ pub struct MapPanel {
     kind: PlotKind,
     palette: Palette,
     logarithmic: bool,
+    contours: bool,
     coastlines: bool,
     inspect_cells: bool,
     missing_text: String,
@@ -158,6 +160,7 @@ impl MapPanel {
                 kind: self.kind,
                 palette: self.palette,
                 logarithmic: self.logarithmic,
+                contours: self.contours,
                 coastlines: self.coastlines,
                 inspect_cells: self.inspect_cells,
                 missing_text: if same_file {
@@ -349,6 +352,7 @@ impl MapPanel {
                             limits: [0.0, 1.0],
                             palette: self.palette,
                             logarithmic: self.logarithmic,
+                            contours: self.contours,
                         };
                         if let Some(view) = &self.view {
                             scale.limits = view.scale.limits;
@@ -421,6 +425,7 @@ impl MapPanel {
             view.show(ui, self.coastlines, &mut self.inspect_cells);
             self.palette = view.scale.palette;
             self.logarithmic = view.scale.logarithmic;
+            self.contours = view.scale.contours;
         }
     }
 }
@@ -494,6 +499,21 @@ impl MapView {
                 })
                 .response
                 .labelled_by(scale_label.id);
+            let style_label =
+                ui.label(RichText::new("Style").color(ui.visuals().weak_text_color()));
+            egui::ComboBox::from_id_salt("style")
+                .selected_text(if self.scale.contours {
+                    "Filled contours"
+                } else {
+                    "Cells"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.scale.contours, false, "Cells");
+                    ui.selectable_value(&mut self.scale.contours, true, "Filled contours");
+                })
+                .response
+                .on_hover_text("Filled contours interpolate between cell centres, as cgeniepy's contourf does; missing cells stay on top.")
+                .labelled_by(style_label.id);
             ui.checkbox(inspect_cells, "Inspect cells").on_hover_text(
                 "Show exact values by pointing at a cell or choosing its row and column.",
             );
@@ -535,7 +555,7 @@ impl MapView {
             ui.small(format!("Reference: {reference}"));
         }
         field(ui, "", |ui, _| {
-            ui.small(format!("{} · no smoothing", self.scale.name()))
+            ui.small(format!("{} · {}", self.scale.name(), self.scale.style()))
         });
         let projection = match &self.projector {
             Ok(p) => p,
@@ -853,12 +873,25 @@ fn section_cell_rect(data: &MapSlice, rect: Rect, y: usize, x: usize) -> Rect {
 fn section_mesh(data: &MapSlice, scale: ColourScale, rect: Rect) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
     mesh.add_colored_rect(rect, Color32::from_rgb(248, 249, 250));
+    if scale.contours
+        && let Some((nodes, width)) = contour_nodes(data, scale)
+    {
+        contour_pieces(&nodes, width, scale, |piece, band| {
+            let points: Vec<_> = piece
+                .iter()
+                .map(|p| section_position(data, rect, p[0], p[1]))
+                .collect();
+            // A sliver the triangulation rejects is too thin to see.
+            let _ = add_polygon(&mut mesh, &points, scale.band_colour(band));
+        });
+    }
     for y in 0..data.y.centers.len() {
         for x in 0..data.x.centers.len() {
-            mesh.add_colored_rect(
-                section_cell_rect(data, rect, y, x),
-                scale.colour(data.values[y * data.x.centers.len() + x]),
-            );
+            let value = data.values[y * data.x.centers.len() + x];
+            if scale.contours && !scale.masked(value) {
+                continue;
+            }
+            mesh.add_colored_rect(section_cell_rect(data, rect, y, x), scale.colour(value));
         }
     }
     mesh
@@ -998,10 +1031,11 @@ fn figure_svg(
                 width - 48.0,
             );
             let description = format!(
-                "{} · {} · {} · no smoothing",
+                "{} · {} · {} · {}",
                 view.data.kind.name(),
                 scale.name(),
-                scale.palette.name()
+                scale.palette.name(),
+                scale.style()
             );
             y += paragraph(
                 painter,
@@ -1334,6 +1368,212 @@ fn add_polygon(mesh: &mut egui::Mesh, points: &[Pos2], color: Color32) -> Option
     Some(())
 }
 
+/// A contour node: horizontal and vertical coordinate, and colour-scale fraction.
+type Node = [f64; 3];
+
+/// Sutherland–Hodgman: the part of a convex polygon where coordinate `axis` is on the kept side of `level`.
+fn clip(polygon: &[Node], axis: usize, level: f64, above: bool) -> Vec<Node> {
+    let inside = |p: &Node| {
+        if above {
+            p[axis] >= level
+        } else {
+            p[axis] <= level
+        }
+    };
+    let mut out = Vec::new();
+    for (i, a) in polygon.iter().enumerate() {
+        let b = &polygon[(i + 1) % polygon.len()];
+        if inside(a) {
+            out.push(*a);
+        }
+        if inside(a) != inside(b) {
+            let t = (level - a[axis]) / (b[axis] - a[axis]);
+            out.push(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t));
+        }
+    }
+    out
+}
+
+/// Masked cells take the value of the nearest unmasked cell, as cgeniepy does before contouring.
+// shortcut: nearest by grid steps (breadth-first), not Euclidean like cgeniepy; differs only far inland, which is covered anyway.
+fn fill_masked(
+    values: &[f64],
+    [ny, nx]: [usize; 2],
+    cyclic: bool,
+    masked: impl Fn(f64) -> bool,
+) -> Option<Vec<f64>> {
+    let mut filled: Vec<_> = values.iter().map(|&v| (!masked(v)).then_some(v)).collect();
+    let mut queue: VecDeque<usize> = (0..values.len()).filter(|&i| filled[i].is_some()).collect();
+    if queue.is_empty() {
+        return None;
+    }
+    while let Some(i) = queue.pop_front() {
+        let x = i % nx;
+        let neighbours = [
+            (i >= nx).then(|| i - nx),
+            (i + nx < ny * nx).then(|| i + nx),
+            if x > 0 {
+                Some(i - 1)
+            } else {
+                cyclic.then(|| i + nx - 1)
+            },
+            if x + 1 < nx {
+                Some(i + 1)
+            } else {
+                cyclic.then(|| i + 1 - nx)
+            },
+        ];
+        for n in neighbours.into_iter().flatten() {
+            if filled[n].is_none() {
+                filled[n] = filled[i];
+                queue.push_back(n);
+            }
+        }
+    }
+    Some(filled.into_iter().map(Option::unwrap).collect())
+}
+
+/// Cell centres with the outer cell edges added, so filled contours reach the edge of the domain.
+fn edge_nodes(axis: &Axis) -> Vec<f64> {
+    let c = &axis.centers;
+    let n = c.len();
+    if n == 1 {
+        return vec![axis.bounds[0][0], c[0], axis.bounds[0][1]];
+    }
+    let outer = |i: usize, neighbour: usize| {
+        let [a, b] = axis.bounds[i];
+        if (a - c[neighbour]).abs() > (b - c[neighbour]).abs() {
+            a
+        } else {
+            b
+        }
+    };
+    let mut nodes = vec![outer(0, 1)];
+    nodes.extend_from_slice(c);
+    nodes.push(outer(n - 1, n - 2));
+    nodes
+}
+
+/// The node grid (row-major) and its width, after cgeniepy's `_fill_to_edges`.
+fn contour_nodes(data: &MapSlice, scale: ColourScale) -> Option<(Vec<Node>, usize)> {
+    let [ny, nx] = data.shape;
+    let [xmin, xmax] = data.x.extent();
+    let cyclic = data.kind == PlotKind::Map
+        && data.cell_polygons.is_none()
+        && nx > 1
+        && (xmax - xmin - 360.0).abs() < 1e-6;
+    let filled = fill_masked(&data.values, data.shape, cyclic, |v| scale.masked(v))?;
+    let fraction = |row: usize, column: usize| scale.fraction(filled[row * nx + column]);
+    let mut nodes = Vec::new();
+    if data.cell_polygons.is_some() {
+        // shortcut: curved grids contour between centres only, so half a cell is unfilled at the grid edge.
+        for row in 0..ny {
+            for column in 0..nx {
+                let [x, y] = data.cell_center(row, column);
+                nodes.push([x, y, fraction(row, column)]);
+            }
+        }
+        return Some((nodes, nx));
+    }
+    let ys = edge_nodes(&data.y);
+    let xs = if cyclic {
+        // A global grid closes across the seam instead of stopping at its edges.
+        let c = &data.x.centers;
+        let mut xs = c.clone();
+        xs.push(c[0] + 360.0 * (c[1] - c[0]).signum());
+        xs
+    } else {
+        edge_nodes(&data.x)
+    };
+    for (i, &y) in ys.iter().enumerate() {
+        let row = i.saturating_sub(1).min(ny - 1);
+        for (j, &x) in xs.iter().enumerate() {
+            let column = if cyclic {
+                j % nx
+            } else {
+                j.saturating_sub(1).min(nx - 1)
+            };
+            nodes.push([x, y, fraction(row, column)]);
+        }
+    }
+    Some((nodes, xs.len()))
+}
+
+/// Filled contours: each node quad splits into two triangles, and linear interpolation over a
+/// triangle makes each band's share of it a single convex polygon.
+fn contour_pieces(
+    nodes: &[Node],
+    width: usize,
+    scale: ColourScale,
+    mut piece: impl FnMut(&[Node], usize),
+) {
+    for i in 0..(nodes.len() / width).saturating_sub(1) {
+        for j in 0..width - 1 {
+            let [a, b, c, d] = [
+                i * width + j,
+                i * width + j + 1,
+                (i + 1) * width + j + 1,
+                (i + 1) * width + j,
+            ]
+            .map(|k| nodes[k]);
+            for triangle in [[a, b, c], [a, c, d]] {
+                let t = triangle.map(|p| p[2]);
+                let lowest = scale.band(t[0].min(t[1]).min(t[2]));
+                let highest = scale.band(t[0].max(t[1]).max(t[2]));
+                for band in lowest..=highest {
+                    let [lo, hi] = [band, band + 1].map(|e| e as f64 / CONTOUR_LEVELS as f64);
+                    let part = clip(&clip(&triangle, 2, lo, true), 2, hi, false);
+                    if part.len() >= 3 {
+                        piece(&part, band);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Projects one contour piece, split at the date line so each part stays on its side of the map.
+fn add_contour_piece(
+    mesh: &mut egui::Mesh,
+    projection: &Projector,
+    rect: Rect,
+    piece: &[Node],
+    colour: Color32,
+) {
+    // Neighbouring centres of a curved grid can sit on opposite sides of the date line.
+    let first = piece[0][0];
+    let piece: Vec<Node> = piece
+        .iter()
+        .map(|&[x, y, t]| [first + wrap_longitude(x - first), y, t])
+        .collect();
+    let longitudes = piece.iter().map(|p| p[0]);
+    let lo = longitudes.clone().fold(f64::INFINITY, f64::min);
+    let hi = longitudes.fold(f64::NEG_INFINITY, f64::max);
+    let mut parts = Vec::new();
+    let mut rest = piece;
+    let mut seam = ((lo - 180.0) / 360.0).floor() * 360.0 + 180.0;
+    while seam < hi {
+        if seam > lo {
+            parts.push(clip(&rest, 0, seam, false));
+            rest = clip(&rest, 0, seam, true);
+        }
+        seam += 360.0;
+    }
+    parts.push(rest);
+    for part in parts.into_iter().filter(|p| p.len() >= 3) {
+        let middle = part.iter().map(|p| p[0]).sum::<f64>() / part.len() as f64;
+        let shift = wrap_longitude(middle) - middle;
+        let polygon: GeoPolygon = part
+            .iter()
+            .map(|p| [(p[0] + shift).clamp(-180.0, 180.0), p[1].clamp(-90.0, 90.0)])
+            .collect();
+        if let Some(points) = projected_polygon(projection, rect, &polygon) {
+            // A sliver the triangulation rejects is too thin to see.
+            let _ = add_polygon(mesh, &points, colour);
+        }
+    }
+}
+
 fn map_mesh(
     data: &MapSlice,
     scale: ColourScale,
@@ -1349,8 +1589,20 @@ fn map_mesh(
         [-90.0, 90.0],
         Color32::from_rgb(248, 249, 250),
     )?;
+    if scale.contours
+        && let Some((nodes, width)) = contour_nodes(data, scale)
+    {
+        contour_pieces(&nodes, width, scale, |piece, band| {
+            add_contour_piece(&mut mesh, projection, rect, piece, scale.band_colour(band));
+        });
+    }
+    // Over filled contours only the masked cells are drawn, leaving the model's own coastline.
+    let hidden = |value: f64| scale.contours && !scale.masked(value);
     if let Some(cells) = &data.cell_polygons {
         for (parts, &value) in cells.iter().zip(&data.values) {
+            if hidden(value) {
+                continue;
+            }
             for polygon in parts {
                 let points = projected_polygon(projection, rect, polygon)?;
                 add_polygon(&mut mesh, &points, scale.colour(value))?;
@@ -1362,6 +1614,9 @@ fn map_mesh(
     for (y, &latitude) in data.y.bounds.iter().enumerate() {
         for (x, &longitude) in data.x.bounds.iter().enumerate() {
             let value = data.values[y * nx + x];
+            if hidden(value) {
+                continue;
+            }
             let color = scale.colour(value);
             for part in longitude_parts(longitude) {
                 add_cell(&mut mesh, projection, rect, part, latitude, color)?;
@@ -1471,11 +1726,12 @@ fn draw_colorbar(painter: &egui::Painter, rect: Rect, scale: ColourScale, units:
         );
     }
     painter.add(Shape::mesh(mesh));
-    for i in 0..=4 {
-        if scale.limits[0] == scale.limits[1] && i != 2 {
+    let intervals = if scale.contours { 5 } else { 4 };
+    for i in 0..=intervals {
+        if scale.limits[0] == scale.limits[1] && i != intervals / 2 {
             continue;
         }
-        let fraction = i as f64 / 4.0;
+        let fraction = i as f64 / intervals as f64;
         painter.text(
             Pos2::new(
                 rect.left() + rect.width() * fraction as f32,
@@ -1535,6 +1791,7 @@ mod tests {
                 limits: data.range.unwrap(),
                 palette: Palette::Viridis,
                 logarithmic: false,
+                contours: false,
             };
             let mut view = MapView::new(data, Projection::EqualEarth, scale);
             let context = egui::Context::default();
@@ -1659,6 +1916,7 @@ mod tests {
                     limits: [-1e35, 11.0],
                     palette: Palette::Viridis,
                     logarithmic: false,
+                    contours: false,
                 },
             )),
             reference: Some(Reference {
@@ -1788,6 +2046,7 @@ mod tests {
             limits: [0.0, 1.0],
             palette: Palette::BlueRed,
             logarithmic: false,
+            contours: false,
         };
         scale.auto_range(&flux.values, false);
         assert_eq!(scale.limits, [-1.319323928328231e-6, 1.319323928328231e-6]);
@@ -1822,6 +2081,7 @@ mod tests {
             limits: data.range.unwrap(),
             palette: Palette::Viridis,
             logarithmic: false,
+            contours: false,
         };
         let mut view = MapView::new(data, Projection::EqualEarth, scale);
         let context = egui::Context::default();
@@ -1876,6 +2136,7 @@ mod tests {
             limits: data.range.unwrap(),
             palette: Palette::Viridis,
             logarithmic: false,
+            contours: false,
         };
         let start = Instant::now();
         let mesh = map_mesh(&data, scale, &projector, rect).unwrap();
@@ -2011,6 +2272,7 @@ mod tests {
                         limits: data.range.unwrap(),
                         palette: Palette::Viridis,
                         logarithmic: false,
+                        contours: false,
                     },
                     &projection,
                     rect,
@@ -2119,6 +2381,7 @@ mod tests {
             limits: [1e-8, 6e-6],
             palette: Palette::Viridis,
             logarithmic: true,
+            contours: false,
         };
         for (i, kind) in Projection::ALL.into_iter().enumerate() {
             let projection = Projector::new(kind).unwrap();
@@ -2169,7 +2432,8 @@ mod tests {
             ColourScale {
                 limits: [7.0, 7.0],
                 palette: Palette::Viridis,
-                logarithmic: false
+                logarithmic: false,
+                contours: false,
             }
             .fraction(7.0),
             0.5
@@ -2178,7 +2442,8 @@ mod tests {
             ColourScale {
                 limits: [0.0, 10.0],
                 palette: Palette::Viridis,
-                logarithmic: false
+                logarithmic: false,
+                contours: false,
             }
             .fraction(-10.0),
             0.0
@@ -2282,6 +2547,7 @@ mod tests {
                     limits: [4.0, 27.0],
                     palette: Palette::Viridis,
                     logarithmic: false,
+                    contours: false,
                 },
             )),
             ..MapPanel::default()
@@ -2332,6 +2598,7 @@ mod tests {
                     limits: data.range.unwrap(),
                     palette: Palette::Viridis,
                     logarithmic: false,
+                    contours: false,
                 },
                 &projection,
                 rect,
@@ -2391,6 +2658,7 @@ mod tests {
                     limits: data.range.unwrap(),
                     palette: Palette::Plasma,
                     logarithmic: false,
+                    contours: false,
                 };
                 let mesh = section_mesh(&data, scale, rect);
                 assert!(mesh.is_valid());
@@ -2429,6 +2697,96 @@ mod tests {
                     "{kind:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn filled_contours_cross_the_seam_reach_the_coast_and_export() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let destination = root.join("target/export-previews");
+        std::fs::create_dir_all(&destination).unwrap();
+        let load = |file: &str, variable: &str, indices: &[usize], kind| {
+            MapSlice::load(&root.join(file), variable, indices, kind, &[]).unwrap()
+        };
+        let global = load(
+            "samples/temperature.nc",
+            "/temperature",
+            &[0, 0, 0],
+            PlotKind::Map,
+        );
+        let mut coast = global.clone();
+        coast.values[5] = f64::NAN;
+        let curved = load(
+            "samples/curvilinear.nc",
+            "/field",
+            &[0, 1, 0, 0],
+            PlotKind::Map,
+        );
+        let section = load(
+            "samples/packed.nc",
+            "/packed",
+            &[0, 1, 0, 0],
+            PlotKind::LatitudeDepth,
+        );
+        for (name, data) in [
+            ("global", global),
+            ("coast", coast),
+            ("curved", curved),
+            ("section", section),
+        ] {
+            let mut scale = ColourScale {
+                limits: [0.0, 1.0],
+                palette: Palette::Viridis,
+                logarithmic: false,
+                contours: true,
+            };
+            scale.auto_range(&data.values, false);
+            let bands: Vec<_> = (0..CONTOUR_LEVELS).map(|b| scale.band_colour(b)).collect();
+            for kind in Projection::ALL {
+                let projection = Projector::new(kind).unwrap();
+                let rect = Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(720.0, 720.0 / projection.aspect_ratio()),
+                );
+                let mesh = if data.kind == PlotKind::Map {
+                    map_mesh(&data, scale, &projection, rect).unwrap()
+                } else {
+                    section_mesh(&data, scale, rect)
+                };
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .all(|v| rect.expand(0.5).contains(v.pos))
+                );
+                let colours: std::collections::HashSet<_> =
+                    mesh.vertices.iter().map(|v| v.color).collect();
+                // Several bands, so the field is interpolated rather than painted cell by cell.
+                assert!(
+                    bands.iter().filter(|b| colours.contains(b)).count() > 3,
+                    "{name}"
+                );
+                assert_eq!(
+                    colours.contains(&MISSING),
+                    data.valid_count < data.values.len(),
+                    "{name}"
+                );
+                if data.kind == PlotKind::Map {
+                    // The background is one cell spanning the globe.
+                    let background = Color32::from_rgb(248, 249, 250);
+                    for triangle in mesh.indices.chunks(3) {
+                        if mesh.vertices[triangle[0] as usize].color == background {
+                            continue;
+                        }
+                        let x = triangle.iter().map(|&i| mesh.vertices[i as usize].pos.x);
+                        let width = x.clone().fold(f32::MIN, f32::max) - x.fold(f32::MAX, f32::min);
+                        assert!(width < rect.width() / 2.0, "{name} {kind:?} spans the map");
+                    }
+                }
+            }
+            let svg = figure_svg(data, scale, Projection::Robinson, true).unwrap();
+            assert!(svg.contains("filled contours, 15 levels"));
+            let png = crate::export::encode(&svg, "png").unwrap();
+            crate::export::save(&destination.join(format!("contour-{name}.png")), &png).unwrap();
         }
     }
 
@@ -2508,6 +2866,7 @@ mod tests {
                 limits: [0.0, 1.0],
                 palette,
                 logarithmic,
+                contours: false,
             };
             scale.auto_range(&data.values, data.reference.is_some());
             let svg = figure_svg(data, scale, projection, coasts).unwrap();
