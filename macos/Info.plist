@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleDisplayName</key>
     <string>NCDive</string>
+    <key>CFBundleIconFile</key>
+    <string>NCDive</string>
     <key>CFBundleExecutable</key>
     <string>ncdive</string>
     <key>CFBundleIdentifier</key>
@@ -15,7 +17,7 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>CFBundleDocumentTypes</key>
