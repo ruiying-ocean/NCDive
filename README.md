@@ -7,8 +7,6 @@
 <p align="center">A fast, lightweight desktop viewer for NetCDF files, inspired by NASA Panoply.<br>
 Open a file, pick a variable, and see it as a map or a section in seconds.</p>
 
-![NCDive interface with the air-temperature variable selected in the sidebar, time and projection selectors, colour controls, and a global temperature map.](docs/images/ncdive-interface.png)
-
 ## Gallery
 
 Every figure below was exported by NCDive (**File → Export PNG…**) from the World Ocean Atlas 2018 annual climatology.
