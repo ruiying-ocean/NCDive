@@ -737,8 +737,11 @@ fn decoded(
     }
     let default_fill = match variable.vartype() {
         // Read declared fills as attributes: a mismatched NaN type can make the C fill query return zero.
-        NcVariableType::Float(_)
-        | NcVariableType::Int(_) if variable.attribute("_FillValue").is_some() => None,
+        NcVariableType::Float(_) | NcVariableType::Int(_)
+            if variable.attribute("_FillValue").is_some() =>
+        {
+            None
+        }
         NcVariableType::Float(FloatType::F32) => variable.fill_value::<f32>()?.map(f64::from),
         NcVariableType::Float(FloatType::F64) => variable.fill_value::<f64>()?,
         NcVariableType::Int(IntType::I8) => variable.fill_value::<i8>()?.map(f64::from),
@@ -1518,8 +1521,11 @@ mod tests {
         let mut file = netcdf::create(&path).unwrap();
         // cfgrib/xarray write ERA5 time as int64 seconds and latitude north to south.
         file.add_dimension("valid_time", 2).unwrap();
-        let mut time = file.add_variable::<i64>("valid_time", &["valid_time"]).unwrap();
-        time.put_attribute("units", "seconds since 1970-01-01").unwrap();
+        let mut time = file
+            .add_variable::<i64>("valid_time", &["valid_time"])
+            .unwrap();
+        time.put_attribute("units", "seconds since 1970-01-01")
+            .unwrap();
         time.put_values(&[662_688_000i64, 665_366_400], ..).unwrap();
         for (name, units, values) in [
             ("latitude", "degrees_north", [10.0, -10.0]),
