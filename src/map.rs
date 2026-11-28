@@ -521,7 +521,7 @@ impl MapView {
             } else {
                 &self.data.units
             });
-            if ui.add(primary_button("Auto range")).on_hover_text("Fit this slice. Differences use limits centred on zero; log scales use positive values.").clicked() {
+            if ui.add(primary_button("Auto range")).on_hover_text("Fit this slice. Differences and Blue–white–red use limits centred on zero; log scales use positive values.").clicked() {
                 self.scale.auto_range(&self.data.values, self.data.reference.is_some());
             }
         });
@@ -1790,7 +1790,7 @@ mod tests {
             logarithmic: false,
         };
         scale.auto_range(&flux.values, false);
-        assert_eq!(Some(scale.limits), flux.range);
+        assert_eq!(scale.limits, [-1.319323928328231e-6, 1.319323928328231e-6]);
         let destination = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/export-previews");
         std::fs::create_dir_all(&destination).unwrap();
         std::fs::write(

@@ -75,7 +75,8 @@ impl ColourScale {
         } else {
             [0.0, 1.0]
         });
-        if difference && !self.logarithmic {
+        // A diverging palette's white midpoint only means zero when the limits are symmetric.
+        if (difference || self.palette == Palette::BlueRed) && !self.logarithmic {
             let extent = self.limits[0].abs().max(self.limits[1].abs());
             self.limits = [-extent, extent];
         }
@@ -155,6 +156,11 @@ mod tests {
         scale.auto_range(&[-2.0, 5.0, f64::NAN], true);
         assert_eq!(scale.limits, [-5.0, 5.0]);
         assert_eq!(scale.fraction(0.0), 0.5);
+        scale.auto_range(&[-2.0, 5.0], false);
+        assert_eq!(scale.limits, [-5.0, 5.0]);
+        scale.palette = Palette::Viridis;
+        scale.auto_range(&[-2.0, 5.0], false);
+        assert_eq!(scale.limits, [-2.0, 5.0]);
         assert_eq!(Palette::Viridis.colour(0.0), Color32::from_rgb(68, 1, 84));
         assert_eq!(
             Palette::Viridis.colour(1.0),
