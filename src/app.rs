@@ -9,7 +9,8 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::dataset::{AttributeInfo, Dataset, DimensionInfo, VariableInfo};
 
-const ACCENT: Color32 = Color32::from_rgb(16, 102, 112);
+// The app icon's blue, dark enough for small labels on the light panels (5.4:1).
+const ACCENT: Color32 = Color32::from_rgb(21, 101, 192);
 
 #[derive(Default)]
 pub struct NcDiveApp {
@@ -217,7 +218,7 @@ impl eframe::App for NcDiveApp {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(242, 245, 246))
+                    .fill(Color32::from_rgb(241, 244, 248))
                     .inner_margin(10),
             )
             .show(ui, |ui| {
@@ -252,7 +253,7 @@ impl eframe::App for NcDiveApp {
                 .size_range(200.0..=440.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(247, 249, 249))
+                        .fill(Color32::from_rgb(246, 248, 251))
                         .inner_margin(16),
                 )
                 .show(ui, |ui| {
@@ -394,8 +395,8 @@ impl eframe::App for NcDiveApp {
 
 fn visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::light();
-    let tint = Color32::from_rgb(209, 235, 237);
-    let hover = Color32::from_rgb(237, 246, 247);
+    let tint = Color32::from_rgb(220, 234, 251);
+    let hover = Color32::from_rgb(239, 245, 253);
     visuals.selection.bg_fill = tint;
     visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
     let widgets = &mut visuals.widgets;
@@ -418,7 +419,7 @@ fn visuals() -> egui::Visuals {
 
 const LABEL_WIDTH: f32 = 96.0;
 
-/// A small teal heading that groups the controls below it.
+/// A small accent-coloured heading that groups the controls below it.
 pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(12.0);
     ui.label(RichText::new(title).small().strong().color(ACCENT));
